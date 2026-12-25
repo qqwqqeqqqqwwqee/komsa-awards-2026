@@ -1,0 +1,59 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function owner(uid) { return signedIn() && request.auth.uid == uid; }
+    function organizer() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role == 'organizer';
+    }
+    function votingOpen() { return get(/databases/$(database)/documents/settings/event).data.open == true; }
+    function catalog() { return get(/databases/$(database)/documents/catalog/public).data; }
+    function validHeader(version) {
+      return request.resource.data.keys().hasAll(['version', 'catalogRevision', 'savedAt'])
+        && request.resource.data.keys().hasOnly(['version', 'catalogRevision', 'savedAt'])
+        && request.resource.data.version is int
+        && request.resource.data.version == version
+        && request.resource.data.catalogRevision == catalog().revision
+        && request.resource.data.savedAt == request.time;
+    }
+    function validChoice(uid, nominationId) {
+      let data = request.resource.data;
+      let header = getAfter(/databases/$(database)/documents/ballots/$(uid)).data;
+      let nominations = catalog().nominations;
+      return data.keys().hasAll(['nomineeId', 'version', 'savedAt'])
+        && data.keys().hasOnly(['nomineeId', 'version', 'savedAt'])
+        && data.version is int
+        && data.version == header.version
+        && data.savedAt == request.time
+        && header.savedAt == request.time
+        && nominationId in nominations
+        && (data.nomineeId == null || (data.nomineeId is string && data.nomineeId in nominations[nominationId].nominees));
+    }
+
+    match /admins/{uid} {
+      allow get: if owner(uid);
+      allow list, write: if false;
+    }
+    match /settings/event { allow get: if true; allow write: if organizer(); }
+    match /catalog/{visibility} {
+      allow get: if visibility == 'public' || organizer();
+      allow write: if organizer();
+    }
+    match /adminReveals/settings { allow get, write: if organizer(); }
+    match /ballots/{uid} {
+      allow get: if owner(uid) || organizer();
+      allow list: if organizer();
+      allow create: if owner(uid) && votingOpen() && validHeader(1);
+      allow update: if owner(uid) && votingOpen() && validHeader(resource.data.version + 1);
+      allow delete: if false;
+      match /choices/{nominationId} {
+        allow read: if owner(uid) || organizer();
+        allow create, update: if owner(uid) && votingOpen() && validChoice(uid, nominationId);
+        allow delete: if false;
+      }
+    }
+    match /{parent=**}/choices/{id} { allow read: if organizer(); }
+  }
+}
